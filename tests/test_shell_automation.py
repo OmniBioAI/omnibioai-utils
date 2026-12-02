@@ -98,3 +98,62 @@ def test_split_general_corpus_in_temp_copy(tmp_path):
     assert not list(src_dir.glob("*.json"))
     assert "-printf" not in text
     assert '"${path#./}"' in text
+
+
+def _plugin_sync_env(tmp_path, packages_page1, versions):
+    """Fake curl/docker on PATH for check_plugin_image_sync.sh; curl logs every URL it is asked for."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "packages1.json").write_text(packages_page1)
+    (tmp_path / "versions.json").write_text(versions)
+    (bin_dir / "curl").write_text(f"""#!/bin/bash
+url="${{@: -1}}"
+echo "$url" >> {tmp_path}/curl.log
+case "$url" in
+  */rate_limit) echo '{{"resources":{{"core":{{"remaining":4000,"reset":0}}}}}}' ;;
+  */versions*) cat {tmp_path}/versions.json ;;
+  *page=1) cat {tmp_path}/packages1.json ;;
+  *page=*) echo '[]' ;;
+esac
+""")
+    (bin_dir / "docker").write_text("""#!/bin/bash
+[ "$1" = images ] && echo "ghcr.io/omnibioai/omnibioai-plugin-demo:1.0.0"
+[ "$1" = inspect ] && echo "2026-01-01T00:00:00Z"
+""")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_TOKEN": "test"}
+
+
+def _run_plugin_sync(tmp_path, env):
+    return subprocess.run(["bash", str(ROOT / "check_plugin_image_sync.sh")], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60)
+
+
+def test_plugin_sync_stops_on_a_github_error_object(tmp_path):
+    """A rate-limit error object on the package list ends the run with one [ERROR] line instead of paging forever."""
+    env = _plugin_sync_env(tmp_path, '{"message": "API rate limit exceeded", "documentation_url": "x", "status": "403"}', "[]")
+    result = _run_plugin_sync(tmp_path, env)
+    assert result.returncode == 1
+    assert "[ERROR] registry package list, page 1: API rate limit exceeded" in result.stdout
+    assert "Cannot index" not in result.stderr
+    assert len((tmp_path / "curl.log").read_text().splitlines()) == 1
+
+
+def test_plugin_sync_reports_a_failed_version_lookup(tmp_path):
+    """An error object from a version lookup is an unchecked image and a failed run, not "zero versions"."""
+    env = _plugin_sync_env(tmp_path, '[{"name": "omnibioai-plugin-demo"}]', '{"message": "Not Found"}')
+    result = _run_plugin_sync(tmp_path, env)
+    assert result.returncode == 1
+    assert "version lookup failed: Not Found" in result.stdout
+    assert "SWEEP_COMPLETE: NO" in result.stdout
+    assert "GAP-MISSING" not in result.stdout
+
+
+def test_plugin_sync_happy_path(tmp_path):
+    """A package on the registry pushed after the local build is OK and the run exits 0 with no error text."""
+    env = _plugin_sync_env(tmp_path, '[{"name": "omnibioai-plugin-demo"}]', '[{"created_at": "2026-06-01T00:00:00Z"}]')
+    result = _run_plugin_sync(tmp_path, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK (on registry, not stale): 1" in result.stdout
+    assert "SWEEP_COMPLETE: yes" in result.stdout
+    assert "error" not in result.stdout.lower()
