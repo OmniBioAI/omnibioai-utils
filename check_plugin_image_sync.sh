@@ -33,6 +33,7 @@ ORG="omnibioai"
 GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null)}"
 : "${GH_TOKEN:?No GH_TOKEN set and 'gh auth token' returned nothing -- run 'gh auth login' or export GH_TOKEN}"
 RATE_LIMIT_FLOOR=200      # pause if remaining calls drop below this
+MAX_PAGES=50              # registry list pages; ~2 today, so 50 only stops a runaway loop
 BATCH_SIZE=20             # check remaining quota every N version lookups
 REPORT_FILE="./plugin_sync_report_$(date +%Y%m%d_%H%M%S).txt"
 
@@ -41,6 +42,18 @@ gh_api_get() {
 }
 
 to_epoch() { date -d "$1" +%s 2>/dev/null; }
+
+# Prints why an API response is not the JSON array we asked for (GitHub's
+# error object, e.g. a rate limit or missing read:packages scope), or nothing
+# when it is one. An error object has a non-zero `length` too, so without this
+# the page loop below never ended and spent the whole hourly quota (2026-12-02).
+api_error() {
+  local msg
+  [ -z "$1" ] && { printf 'empty response'; return; }
+  msg=$(printf '%s' "$1" | jq -r 'if type == "array" then "" else (.message // "unexpected JSON response") end' 2>/dev/null) \
+    || msg="non-JSON response"
+  printf '%s' "$msg"
+}
 
 check_rate_limit() {
   # /rate_limit itself is free -- does not consume quota
@@ -65,6 +78,15 @@ page=1
 declare -A REGISTRY_PLUGINS=()   # name -> 1
 while : ; do
   resp=$(gh_api_get "https://api.github.com/orgs/${ORG}/packages?package_type=container&per_page=100&page=${page}")
+  err=$(api_error "$resp")
+  if [ -n "$err" ]; then
+    echo "[ERROR] registry package list, page $page: $err" | tee -a "$REPORT_FILE"
+    exit 1
+  fi
+  if [ "$page" -gt "$MAX_PAGES" ]; then
+    echo "[ERROR] registry package list still returning results after $MAX_PAGES pages; stopping" | tee -a "$REPORT_FILE"
+    exit 1
+  fi
   count=$(echo "$resp" | jq 'length' 2>/dev/null)
   [ -z "$count" ] || [ "$count" = "0" ] || [ "$count" = "null" ] && break
   while IFS= read -r name; do
@@ -79,6 +101,7 @@ echo "=== Step 3: compare + check staleness (rate-limit aware) ===" | tee -a "$R
 
 gap_missing=0
 gap_stale=0
+lookup_errors=0
 ok=0
 checked=0
 sweep_complete=true
@@ -119,6 +142,14 @@ for ref in "${LOCAL_PLUGINS[@]}"; do
   fi
 
   resp=$(gh_api_get "https://api.github.com/orgs/${ORG}/packages/container/${pkg}/versions?per_page=100")
+  err=$(api_error "$resp")
+  if [ -n "$err" ]; then
+    echo "[ERROR] $ref -- version lookup failed: $err" | tee -a "$REPORT_FILE"
+    lookup_errors=$((lookup_errors+1))
+    sweep_complete=false
+    UNCHECKED+=("$ref")
+    continue
+  fi
   latest_remote=$(echo "$resp" | jq -r 'if length > 0 then (max_by(.created_at) | .created_at) else empty end')
   checked=$((checked+1))
 
@@ -151,10 +182,14 @@ echo "GAP - registry stale:        $gap_stale" | tee -a "$REPORT_FILE"
 if $sweep_complete; then
   echo "SWEEP_COMPLETE: yes -- every local plugin image was checked" | tee -a "$REPORT_FILE"
 else
-  echo "SWEEP_COMPLETE: NO -- ${#UNCHECKED[@]} images were NOT checked due to rate limiting:" | tee -a "$REPORT_FILE"
+  echo "SWEEP_COMPLETE: NO -- ${#UNCHECKED[@]} images were NOT checked (rate limit or failed lookup):" | tee -a "$REPORT_FILE"
   for u in "${UNCHECKED[@]}"; do echo "    - $u" | tee -a "$REPORT_FILE"; done
   echo "  Re-run this script to resume; do not treat this run's clean summary as a full-sweep guarantee." | tee -a "$REPORT_FILE"
 fi
 
 echo "" | tee -a "$REPORT_FILE"
 echo "Full report: $REPORT_FILE"
+if [ "$lookup_errors" -gt 0 ]; then
+  echo "[ERROR] $lookup_errors version lookup(s) failed; see above" | tee -a "$REPORT_FILE"
+  exit 1
+fi
