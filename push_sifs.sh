@@ -8,10 +8,14 @@
 #   --arch arm64  <name>_arm64.sif  -> :arm64  (default)
 #   --arch amd64  <name>_x86_64.sif -> :amd64
 #
-# A tool is skipped only when both tags already resolve to a manifest whose
-# layer is this file's sha256. If the mutable tag points at a different file
-# it is re-pushed and reported as "updated". The local sha256 comes from
-# MANIFEST.tsv / SHA256SUMS in SIF_DIR when listed there, else is computed.
+# Layers are pushed with the SIF media type so `apptainer pull oras://` accepts
+# them. A tool is skipped only when both tags already resolve to a manifest
+# whose layer is this file's sha256 with that media type. If the mutable tag
+# points at a different file it is re-pushed and reported as "updated"; if it
+# holds this file under another media type (e.g. the generic tar layer older
+# pushes used) it is re-pushed as "retyped", which reuses the blob already in
+# the registry. The local sha256 comes from MANIFEST.tsv / SHA256SUMS in
+# SIF_DIR when listed there, else is computed.
 #
 # Every push is recorded in a TSV (default under
 # $OMNIBIOAI_ROOT/notes/x86-node/ghcr/), which may not live inside SIF_DIR.
@@ -31,6 +35,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ecosystem_path.sh"
 NEW_ORG="omnibioai"
 PKG_PREFIX="omnibioai-sif"     # -> ghcr.io/omnibioai/omnibioai-sif/<name>:<tag>
 REGISTRY="ghcr.io"
+# The media types apptainer's oras:// client reads (and `apptainer push` writes).
+SIF_LAYER_TYPE="application/vnd.sylabs.sif.layer.v1.sif"
+SIF_CONFIG_TYPE="application/vnd.sylabs.sif.config.v1+json"
 TSV_HEADER=$'utc_time\tarch\tsif\tname\ttag\timmutable_tag\tlocal_sha256\tsha_source\taction\tremote_digest'
 
 usage() {
@@ -91,14 +98,14 @@ local_sha256() {
 
 # ---- registry ----
 
-# Prints the layer digests of a remote ref. Returns 0 if found, 1 if the
-# tag/package does not exist, 2 on any other error (auth, network).
+# Prints "<digest> <mediaType>" per layer of a remote ref. Returns 0 if found,
+# 1 if the tag/package does not exist, 2 on any other error (auth, network).
 remote_layers() {
   local out err rc
   err=$(mktemp)
   if out=$(oras manifest fetch "$1" 2>"$err"); then
     rm -f "$err"
-    jq -r '.layers[]?.digest' <<<"$out"
+    jq -r '.layers[]? | "\(.digest) \(.mediaType)"' <<<"$out"
     return 0
   fi
   if grep -qiE 'not found|manifest_unknown|name_unknown' "$err"; then rc=1; else rc=2; sed 's/^/    /' "$err" >&2; fi
@@ -106,9 +113,14 @@ remote_layers() {
   return "$rc"
 }
 
-has_layer() {
-  # $1 = newline-separated digests, $2 = sha256 hex
-  grep -Fxq "sha256:$2" <<<"$1"
+# How a remote ref relates to the local file: "ok" (this sha256 as a SIF
+# layer), "retype" (this sha256 under another media type) or "other".
+layer_state() {
+  # $1 = remote_layers output, $2 = sha256 hex
+  if grep -Fxq "sha256:$2 $SIF_LAYER_TYPE" <<<"$1"; then echo ok
+  elif grep -q "^sha256:$2 " <<<"$1"; then echo retype
+  else echo other
+  fi
 }
 
 # ---- main ----
@@ -173,9 +185,9 @@ main() {
   $dry_run && echo "DRY RUN: nothing will be pushed and no log written" || echo "log=$log"
 
   shopt -s nullglob
-  local count_total=0 count_new=0 count_updated=0 count_immutable=0 count_current=0 count_excluded=0 count_no_match=0 count_failed=0
+  local count_total=0 count_new=0 count_updated=0 count_retyped=0 count_immutable=0 count_current=0 count_excluded=0 count_no_match=0 count_failed=0
   local base name sha_line sha sha_source imm repo mut_ref imm_ref
-  local mut_layers imm_layers mut_rc imm_rc action reason op remote_digest
+  local mut_layers imm_layers mut_rc imm_rc mut_state imm_state action reason op remote_digest
 
   skip() {
     echo "  [$1] $base: $2"
@@ -218,34 +230,41 @@ main() {
 
     imm_layers=$(remote_layers "$imm_ref"); imm_rc=$?
     if [[ $imm_rc -eq 2 ]]; then fail "could not inspect $imm_ref"; continue; fi
-    if [[ $imm_rc -eq 0 ]] && ! has_layer "$imm_layers" "$sha"; then
+    imm_state=missing
+    [[ $imm_rc -eq 0 ]] && imm_state=$(layer_state "$imm_layers" "$sha")
+    if [[ $imm_state == other ]]; then
       fail "$imm_ref exists but does not contain sha256:$sha"
       continue
     fi
     mut_layers=$(remote_layers "$mut_ref"); mut_rc=$?
     if [[ $mut_rc -eq 2 ]]; then fail "could not inspect $mut_ref"; continue; fi
+    mut_state=missing
+    [[ $mut_rc -eq 0 ]] && mut_state=$(layer_state "$mut_layers" "$sha")
 
-    if [[ $mut_rc -eq 0 ]] && has_layer "$mut_layers" "$sha"; then
-      if [[ $imm_rc -eq 0 ]]; then
+    if [[ $mut_state == ok ]]; then
+      if [[ $imm_state == ok ]]; then
         echo "  [up-to-date] $base: :$tag and :$imm already hold sha256:${sha:0:12}"
         count_current=$((count_current+1))
         continue
       fi
-      action="immutable-added"
-      reason=":$tag already holds this file; adding missing :$imm"
+      if [[ $imm_state == missing ]]; then
+        action="immutable-added"
+        reason=":$tag already holds this file; adding missing :$imm"
+      else
+        action="retyped"
+        reason=":$imm holds this file as $(cut -d' ' -f2 <<<"$imm_layers" | head -1); pointing it at :$tag"
+      fi
       op=(oras tag "$mut_ref" "$imm")
     else
-      if [[ $mut_rc -eq 1 ]]; then
-        action="new"
-        reason=":$tag does not exist"
-      else
-        action="updated"
-        reason=":$tag holds $(head -1 <<<"$mut_layers" | cut -c1-19), local is sha256:${sha:0:12}"
-      fi
-      if [[ $imm_rc -eq 0 ]]; then
+      case "$mut_state" in
+        missing) action="new"; reason=":$tag does not exist" ;;
+        retype) action="retyped"; reason=":$tag holds this file as $(cut -d' ' -f2 <<<"$mut_layers" | head -1), not $SIF_LAYER_TYPE" ;;
+        *) action="updated"; reason=":$tag holds $(head -1 <<<"$mut_layers" | cut -c1-19), local is sha256:${sha:0:12}" ;;
+      esac
+      if [[ $imm_state == ok ]]; then
         op=(oras tag "$imm_ref" "$tag")
       else
-        op=(oras push "${repo}:${tag},${imm}" "$base")
+        op=(oras push --config "/dev/null:$SIF_CONFIG_TYPE" "${repo}:${tag},${imm}" "$base:$SIF_LAYER_TYPE")
       fi
     fi
 
@@ -264,6 +283,7 @@ main() {
     case "$action" in
       new) count_new=$((count_new+1)) ;;
       updated) count_updated=$((count_updated+1)) ;;
+      retyped) count_retyped=$((count_retyped+1)) ;;
       immutable-added) count_immutable=$((count_immutable+1)) ;;
     esac
   done
@@ -275,6 +295,7 @@ main() {
   echo "Total .sif files seen:        $count_total"
   echo "$verb (new):            $count_new"
   echo "$verb (updated):        $count_updated"
+  echo "$verb (retyped):        $count_retyped"
   echo "Immutable tag added:          $count_immutable"
   echo "Already up to date:           $count_current"
   echo "Excluded:                     $count_excluded"
