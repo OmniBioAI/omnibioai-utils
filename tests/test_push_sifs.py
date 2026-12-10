@@ -1,0 +1,226 @@
+"""Tests for push_sifs.sh: the SIF filename -> package/tag mapping, the
+local sha256 lookup, and dry-run/real runs against a fake oras on PATH
+that keeps registry state as one manifest file per ref.
+
+Developer: Manish Kumar <manish@omnibioai.org>
+"""
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "push_sifs.sh"
+REPO = "ghcr.io/omnibioai/omnibioai-sif"
+
+
+def call(function, *args, cwd=None):
+    """Source push_sifs.sh without running main and call one function."""
+    return subprocess.run(["bash", "-c", 'source "$1"; shift; "$@"', "bash", str(SCRIPT), function, *args], cwd=cwd, text=True, capture_output=True)
+
+
+@pytest.mark.parametrize("arch, base, name", [
+    ("arm64", "InterProScan_arm64.sif", "interproscan"),
+    ("arm64", "bwa-mem2_arm64.sif", "bwa-mem2"),
+    ("amd64", "fastp_x86_x86_64.sif", "fastp_x86"),
+    ("amd64", "snp_dists_x86_x86_64.sif", "snp_dists_x86"),
+])
+def test_sif_name_maps_each_arch(arch, base, name):
+    result = call("sif_name", arch, base)
+    assert result.returncode == 0
+    assert result.stdout.strip() == name
+
+
+@pytest.mark.parametrize("arch, base", [
+    ("amd64", "fastp_arm64.sif"),
+    ("arm64", "fastp_x86_64.sif"),
+    ("amd64", "_x86_64.sif"),
+    ("arm64", "bad name_arm64.sif"),
+    ("arm64", "trailing-_arm64.sif"),
+    ("x86_64", "fastp_x86_64.sif"),
+])
+def test_sif_name_rejects_other_arch_and_invalid_names(arch, base):
+    assert call("sif_name", arch, base).returncode != 0
+
+
+def test_tag_suffix_and_immutable_tag():
+    assert call("sif_suffix", "arm64").stdout.strip() == "_arm64.sif"
+    assert call("sif_suffix", "amd64").stdout.strip() == "_x86_64.sif"
+    assert call("immutable_tag", "amd64", "033b0682629ff21ab9c5").stdout.strip() == "amd64-033b0682629f"
+
+
+def test_local_sha256_prefers_manifest_then_sums_then_computes(tmp_path):
+    (tmp_path / "a_x86_64.sif").write_bytes(b"a")
+    (tmp_path / "b_x86_64.sif").write_bytes(b"b")
+    (tmp_path / "c_x86_64.sif").write_bytes(b"c")
+    (tmp_path / "MANIFEST.tsv").write_text("tool_id\tsif\tsif_sha256\na\ta_x86_64.sif\t" + "1" * 64 + "\n")
+    (tmp_path / "SHA256SUMS").write_text("1" * 64 + "  a_x86_64.sif\n" + "2" * 64 + " *b_x86_64.sif\n")
+    assert call("local_sha256", "a_x86_64.sif", cwd=tmp_path).stdout == "1" * 64 + "\tMANIFEST.tsv\n"
+    assert call("local_sha256", "b_x86_64.sif", cwd=tmp_path).stdout == "2" * 64 + "\tSHA256SUMS\n"
+    assert call("local_sha256", "c_x86_64.sif", cwd=tmp_path).stdout == hashlib.sha256(b"c").hexdigest() + "\tcomputed\n"
+    (tmp_path / "SHA256SUMS").write_text("3" * 64 + "  a_x86_64.sif\n")
+    conflict = call("local_sha256", "a_x86_64.sif", cwd=tmp_path)
+    assert conflict.returncode != 0
+    assert "disagree" in conflict.stderr
+
+
+FAKE_ORAS = r"""#!/bin/bash
+state="$FAKE_ORAS_STATE"
+echo "$*" >> "$state/calls.log"
+key() { echo "$1" | tr '/:' '__'; }
+case "$1" in
+  login|logout) exit 0 ;;
+  manifest)
+    ref="$3"
+    [[ "$ref" == *broken* ]] && { echo "Error: unauthorized: denied" >&2; exit 1; }
+    [ -f "$state/$(key "$ref")" ] || { echo "Error: $ref: not found" >&2; exit 1; }
+    cat "$state/$(key "$ref")" ;;
+  push)
+    target="$2"; file="$3"
+    [[ "$file" == */* ]] && { echo "path validation: $file" >&2; exit 1; }
+    sha=$(sha256sum "$file" | cut -d' ' -f1)
+    repo="${target%:*}"; tags="${target##*:}"
+    for t in ${tags//,/ }; do
+      printf '{"layers":[{"digest":"sha256:%s"}],"pushed":"%s"}' "$sha" "$RANDOM" > "$state/$(key "$repo:$t")"
+    done ;;
+  tag)
+    src="$2"; repo="${src%:*}"
+    cp "$state/$(key "$src")" "$state/$(key "$repo:$3")" ;;
+  resolve)
+    echo "sha256:$(sha256sum "$state/$(key "$2")" | cut -d' ' -f1)" ;;
+esac
+"""
+
+
+@pytest.fixture
+def registry(tmp_path):
+    """A fake oras/registry plus a SIF dir; returns a helper namespace."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "oras").write_text(FAKE_ORAS)
+    (bin_dir / "oras").chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    sifs = tmp_path / "sifs"
+    sifs.mkdir()
+
+    class Registry:
+        dir = sifs
+        log = tmp_path / "notes" / "ghcr" / "push.tsv"
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t"}
+
+        @staticmethod
+        def put(ref, content):
+            """Seed a remote ref whose single layer is the sha256 of content."""
+            sha = hashlib.sha256(content).hexdigest()
+            (state / ref.replace("/", "_").replace(":", "_")).write_text(json.dumps({"layers": [{"digest": f"sha256:{sha}"}]}))
+
+        @staticmethod
+        def has(ref):
+            return (state / ref.replace("/", "_").replace(":", "_")).exists()
+
+        @staticmethod
+        def calls():
+            path = state / "calls.log"
+            return path.read_text().splitlines() if path.exists() else []
+
+        @staticmethod
+        def run(*args, cwd=None):
+            return subprocess.run(["bash", str(SCRIPT), *map(str, args)], cwd=cwd or tmp_path, env=Registry.env, text=True, capture_output=True, timeout=60)
+
+    return Registry
+
+
+def _seed_amd64_dir(reg):
+    """new / updated / up-to-date / immutable-missing / excluded / wrong-arch SIFs."""
+    for stem in ("fresh", "changed", "current", "legacy", "licensed"):
+        (reg.dir / f"{stem}_x86_x86_64.sif").write_bytes(stem.encode())
+    (reg.dir / "other_arm64.sif").write_bytes(b"arm")
+    sha = {stem: hashlib.sha256(stem.encode()).hexdigest()[:12] for stem in ("current", "legacy")}
+    reg.put(f"{REPO}/changed_x86:amd64", b"old build")
+    reg.put(f"{REPO}/current_x86:amd64", b"current")
+    reg.put(f"{REPO}/current_x86:amd64-{sha['current']}", b"current")
+    reg.put(f"{REPO}/legacy_x86:amd64", b"legacy")
+    exclude = reg.dir.parent / "exclude.txt"
+    exclude.write_text("# licence: no redistribution\nlicensed_x86   # by package name\n")
+    return exclude, sha
+
+
+def test_dry_run_lists_actions_and_pushes_nothing(registry):
+    exclude, sha = _seed_amd64_dir(registry)
+    result = registry.run("--arch", "amd64", "--dry-run", "--exclude-file", exclude, "--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = result.stdout
+    assert "[would-new] fresh_x86_x86_64.sif" in out and ":amd64 does not exist" in out
+    assert "[would-updated] changed_x86_x86_64.sif" in out
+    assert "[up-to-date] current_x86_x86_64.sif" in out
+    assert f"[would-immutable-added] legacy_x86_x86_64.sif" in out and f"adding missing :amd64-{sha['legacy']}" in out
+    assert "[excluded] licensed_x86_x86_64.sif" in out
+    assert "[no-match] other_arm64.sif" in out
+    assert f"oras push {REPO}/fresh_x86:amd64,amd64-" in out
+    calls = registry.calls()
+    assert not [c for c in calls if c.split()[0] in ("push", "tag")]
+    assert calls[0].startswith("login") and calls[-1] == "logout ghcr.io"
+    assert not registry.log.exists()
+
+
+def test_real_run_pushes_bare_filenames_and_records_digests(registry):
+    exclude, sha = _seed_amd64_dir(registry)
+    result = registry.run("--arch", "amd64", "--exclude-file", exclude, "--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    fresh_sha = hashlib.sha256(b"fresh").hexdigest()
+    assert f"push {REPO}/fresh_x86:amd64,amd64-{fresh_sha[:12]} fresh_x86_x86_64.sif" in registry.calls()
+    assert f"tag {REPO}/legacy_x86:amd64 amd64-{sha['legacy']}" in registry.calls()
+    assert registry.has(f"{REPO}/changed_x86:amd64-{hashlib.sha256(b'changed').hexdigest()[:12]}")
+    assert registry.calls()[-1] == "logout ghcr.io"
+    rows = [line.split("\t") for line in registry.log.read_text().splitlines()]
+    header = rows[0]
+    assert header == ["utc_time", "arch", "sif", "name", "tag", "immutable_tag", "local_sha256", "sha_source", "action", "remote_digest"]
+    by_name = {row[3]: dict(zip(header, row)) for row in rows[1:]}
+    assert set(by_name) == {"fresh_x86", "changed_x86", "legacy_x86"}
+    assert by_name["fresh_x86"]["action"] == "new"
+    assert by_name["fresh_x86"]["local_sha256"] == fresh_sha
+    assert by_name["fresh_x86"]["sha_source"] == "computed"
+    assert by_name["changed_x86"]["action"] == "updated"
+    assert by_name["legacy_x86"]["action"] == "immutable-added"
+    assert all(row["remote_digest"].startswith("sha256:") for row in by_name.values())
+    assert (registry.log.parent / "push.skipped.txt").read_text().split() == ["licensed_x86_x86_64.sif", "other_arm64.sif"]
+    assert not list(registry.dir.glob("*.tsv")) and not list(registry.dir.glob("*.txt"))
+
+    again = registry.run("--arch", "amd64", "--exclude-file", exclude, "--log", registry.log, registry.dir)
+    assert again.returncode == 0
+    assert "Already up to date:           4" in again.stdout
+
+
+def test_arm64_default_keeps_existing_tag_convention(registry):
+    (registry.dir / "InterProScan_arm64.sif").write_bytes(b"ips")
+    (registry.dir / "fastp_x86_x86_64.sif").write_bytes(b"x86")
+    result = registry.run("--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert registry.has(f"{REPO}/interproscan:arm64")
+    assert registry.has(f"{REPO}/interproscan:arm64-{hashlib.sha256(b'ips').hexdigest()[:12]}")
+    assert "[no-match] fastp_x86_x86_64.sif" in result.stdout
+
+
+def test_registry_error_and_immutable_conflict_fail_the_run(registry):
+    (registry.dir / "broken_arm64.sif").write_bytes(b"b")
+    (registry.dir / "clash_arm64.sif").write_bytes(b"c")
+    registry.put(f"{REPO}/clash:arm64-{hashlib.sha256(b'c').hexdigest()[:12]}", b"something else")
+    result = registry.run("--log", registry.log, registry.dir)
+    assert result.returncode == 1
+    assert "!! broken_arm64.sif: could not inspect" in result.stdout
+    assert "!! clash_arm64.sif:" in result.stdout and "does not contain" in result.stdout
+    assert not [c for c in registry.calls() if c.split()[0] in ("push", "tag")]
+    assert registry.calls()[-1] == "logout ghcr.io"
+
+
+def test_rejects_log_inside_sif_dir_bad_arch_and_missing_exclude_file(registry):
+    inside = registry.run("--log", registry.dir / "sub" / "push.tsv", registry.dir)
+    assert inside.returncode == 2 and "inside SIF_DIR" in inside.stderr
+    assert registry.run("--arch", "x86_64", registry.dir).returncode == 2
+    assert registry.run("--exclude-file", registry.dir / "nope", "--log", registry.log, registry.dir).returncode == 2
+    assert registry.calls() == []
