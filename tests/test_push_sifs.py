@@ -16,6 +16,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "push_sifs.sh"
 REPO = "ghcr.io/omnibioai/omnibioai-sif"
+SIF_LAYER = "application/vnd.sylabs.sif.layer.v1.sif"
+TAR_LAYER = "application/vnd.oci.image.layer.v1.tar"
+PUSH_OPTS = "push --config /dev/null:application/vnd.sylabs.sif.config.v1+json"
 
 
 def call(function, *args, cwd=None):
@@ -80,12 +83,15 @@ case "$1" in
     [ -f "$state/$(key "$ref")" ] || { echo "Error: $ref: not found" >&2; exit 1; }
     cat "$state/$(key "$ref")" ;;
   push)
-    target="$2"; file="$3"
+    shift
+    [[ "$1" == --config ]] && shift 2
+    target="$1"; file="${2%%:*}"; mt="${2#*:}"
+    [[ "$2" == *:* ]] || mt=application/vnd.oci.image.layer.v1.tar
     [[ "$file" == */* ]] && { echo "path validation: $file" >&2; exit 1; }
     sha=$(sha256sum "$file" | cut -d' ' -f1)
     repo="${target%:*}"; tags="${target##*:}"
     for t in ${tags//,/ }; do
-      printf '{"layers":[{"digest":"sha256:%s"}],"pushed":"%s"}' "$sha" "$RANDOM" > "$state/$(key "$repo:$t")"
+      printf '{"layers":[{"digest":"sha256:%s","mediaType":"%s"}],"pushed":"%s"}' "$sha" "$mt" "$RANDOM" > "$state/$(key "$repo:$t")"
     done ;;
   tag)
     src="$2"; repo="${src%:*}"
@@ -114,10 +120,10 @@ def registry(tmp_path):
         env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t"}
 
         @staticmethod
-        def put(ref, content):
+        def put(ref, content, media_type=SIF_LAYER):
             """Seed a remote ref whose single layer is the sha256 of content."""
             sha = hashlib.sha256(content).hexdigest()
-            (state / ref.replace("/", "_").replace(":", "_")).write_text(json.dumps({"layers": [{"digest": f"sha256:{sha}"}]}))
+            (state / ref.replace("/", "_").replace(":", "_")).write_text(json.dumps({"layers": [{"digest": f"sha256:{sha}", "mediaType": media_type}]}))
 
         @staticmethod
         def has(ref):
@@ -161,7 +167,8 @@ def test_dry_run_lists_actions_and_pushes_nothing(registry):
     assert f"[would-immutable-added] legacy_x86_x86_64.sif" in out and f"adding missing :amd64-{sha['legacy']}" in out
     assert "[excluded] licensed_x86_x86_64.sif" in out
     assert "[no-match] other_arm64.sif" in out
-    assert f"oras push {REPO}/fresh_x86:amd64,amd64-" in out
+    assert f"oras {PUSH_OPTS} {REPO}/fresh_x86:amd64,amd64-" in out
+    assert f"fresh_x86_x86_64.sif:{SIF_LAYER}" in out
     calls = registry.calls()
     assert not [c for c in calls if c.split()[0] in ("push", "tag")]
     assert calls[0].startswith("login") and calls[-1] == "logout ghcr.io"
@@ -173,7 +180,7 @@ def test_real_run_pushes_bare_filenames_and_records_digests(registry):
     result = registry.run("--arch", "amd64", "--exclude-file", exclude, "--log", registry.log, registry.dir)
     assert result.returncode == 0, result.stdout + result.stderr
     fresh_sha = hashlib.sha256(b"fresh").hexdigest()
-    assert f"push {REPO}/fresh_x86:amd64,amd64-{fresh_sha[:12]} fresh_x86_x86_64.sif" in registry.calls()
+    assert f"{PUSH_OPTS} {REPO}/fresh_x86:amd64,amd64-{fresh_sha[:12]} fresh_x86_x86_64.sif:{SIF_LAYER}" in registry.calls()
     assert f"tag {REPO}/legacy_x86:amd64 amd64-{sha['legacy']}" in registry.calls()
     assert registry.has(f"{REPO}/changed_x86:amd64-{hashlib.sha256(b'changed').hexdigest()[:12]}")
     assert registry.calls()[-1] == "logout ghcr.io"
@@ -224,3 +231,43 @@ def test_rejects_log_inside_sif_dir_bad_arch_and_missing_exclude_file(registry):
     assert registry.run("--arch", "x86_64", registry.dir).returncode == 2
     assert registry.run("--exclude-file", registry.dir / "nope", "--log", registry.log, registry.dir).returncode == 2
     assert registry.calls() == []
+
+
+def test_same_blob_with_another_media_type_is_retyped(registry):
+    """A tag holding this file as a generic tar layer (how earlier pushes
+    were made) is re-pushed as "retyped"; an immutable tag that is already
+    a SIF layer is reused with oras tag instead of a new push."""
+    (registry.dir / "old_arm64.sif").write_bytes(b"old")
+    (registry.dir / "half_arm64.sif").write_bytes(b"half")
+    (registry.dir / "good_arm64.sif").write_bytes(b"good")
+    sha = {stem: hashlib.sha256(stem.encode()).hexdigest()[:12] for stem in ("old", "half", "good")}
+    registry.put(f"{REPO}/old:arm64", b"old", TAR_LAYER)
+    registry.put(f"{REPO}/half:arm64", b"half", TAR_LAYER)
+    registry.put(f"{REPO}/half:arm64-{sha['half']}", b"half")
+    registry.put(f"{REPO}/good:arm64", b"good")
+    registry.put(f"{REPO}/good:arm64-{sha['good']}", b"good", TAR_LAYER)
+
+    dry = registry.run("--dry-run", "--log", registry.log, registry.dir)
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert f"[would-retyped] old_arm64.sif" in dry.stdout and f"holds this file as {TAR_LAYER}, not {SIF_LAYER}" in dry.stdout
+    assert "Would push (retyped):        3" in dry.stdout
+
+    result = registry.run("--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = registry.calls()
+    assert f"{PUSH_OPTS} {REPO}/old:arm64,arm64-{sha['old']} old_arm64.sif:{SIF_LAYER}" in calls
+    assert f"tag {REPO}/half:arm64-{sha['half']} arm64" in calls
+    assert f"tag {REPO}/good:arm64 arm64-{sha['good']}" in calls
+    actions = [line.split("\t")[8] for line in registry.log.read_text().splitlines()[1:]]
+    assert actions == ["retyped", "retyped", "retyped"]
+
+    again = registry.run("--log", registry.log, registry.dir)
+    assert "Already up to date:           3" in again.stdout
+
+
+def test_immutable_tag_with_other_content_still_fails_whatever_its_type(registry):
+    (registry.dir / "clash_arm64.sif").write_bytes(b"c")
+    registry.put(f"{REPO}/clash:arm64-{hashlib.sha256(b'c').hexdigest()[:12]}", b"other", TAR_LAYER)
+    result = registry.run("--log", registry.log, registry.dir)
+    assert result.returncode == 1
+    assert "does not contain" in result.stdout
