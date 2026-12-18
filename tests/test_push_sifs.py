@@ -75,14 +75,19 @@ FAKE_ORAS = r"""#!/bin/bash
 state="$FAKE_ORAS_STATE"
 echo "$*" >> "$state/calls.log"
 key() { echo "$1" | tr '/:' '__'; }
+# Fault injection: a file $state/<name> holding N makes the next N calls misbehave.
+fault() { local f="$state/$1" n; [ -s "$f" ] || return 1; n=$(cat "$f"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$f"; }
 case "$1" in
-  login|logout) exit 0 ;;
+  login) fault hang-login && exec sleep 30; exit 0 ;;
+  logout) exit 0 ;;
   manifest)
     ref="$3"
+    fault reset-fetch && { echo "Error: read: connection reset by peer" >&2; exit 1; }
     [[ "$ref" == *broken* ]] && { echo "Error: unauthorized: denied" >&2; exit 1; }
     [ -f "$state/$(key "$ref")" ] || { echo "Error: $ref: not found" >&2; exit 1; }
     cat "$state/$(key "$ref")" ;;
   push)
+    fault hang-push && exec sleep 30
     shift
     [[ "$1" == --config ]] && shift 2
     target="$1"; file="${2%%:*}"; mt="${2#*:}"
@@ -117,7 +122,7 @@ def registry(tmp_path):
     class Registry:
         dir = sifs
         log = tmp_path / "notes" / "ghcr" / "push.tsv"
-        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t"}
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t", "RETRY_DELAY": "0"}
 
         @staticmethod
         def put(ref, content, media_type=SIF_LAYER):
@@ -128,6 +133,11 @@ def registry(tmp_path):
         @staticmethod
         def has(ref):
             return (state / ref.replace("/", "_").replace(":", "_")).exists()
+
+        @staticmethod
+        def fault(name, count):
+            """Make the fake oras misbehave on its next `count` calls of one kind."""
+            (state / name).write_text(str(count))
 
         @staticmethod
         def calls():
@@ -271,3 +281,60 @@ def test_immutable_tag_with_other_content_still_fails_whatever_its_type(registry
     result = registry.run("--log", registry.log, registry.dir)
     assert result.returncode == 1
     assert "does not contain" in result.stdout
+
+
+def test_stalled_push_times_out_and_is_retried(registry):
+    """A push that hangs is killed after --push-timeout and retried; the
+    retry succeeds and the package is recorded as new."""
+    (registry.dir / "slow_x86_x86_64.sif").write_bytes(b"slow")
+    registry.fault("hang-push", 1)
+    result = registry.run("--arch", "amd64", "--push-timeout", "2", "--retries", "2", "--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "oras push timed out after 2s (attempt 1/2)" in result.stderr
+    assert len([c for c in registry.calls() if c.startswith("push ")]) == 2
+    assert registry.log.read_text().splitlines()[1].split("\t")[8] == "new"
+
+
+def test_push_that_keeps_stalling_fails_that_file_and_the_run_continues(registry):
+    """After --retries timed-out attempts the file fails, the next file is
+    still pushed, and the run exits 1."""
+    (registry.dir / "aaa_x86_x86_64.sif").write_bytes(b"a")
+    (registry.dir / "bbb_x86_x86_64.sif").write_bytes(b"b")
+    registry.fault("hang-push", 2)
+    result = registry.run("--arch", "amd64", "--push-timeout", "1", "--retries", "2", "--log", registry.log, registry.dir)
+    assert result.returncode == 1
+    assert "!! aaa_x86_x86_64.sif: push failed after 2 attempts" in result.stdout
+    assert registry.has(f"{REPO}/bbb_x86:amd64")
+    assert not registry.has(f"{REPO}/aaa_x86:amd64")
+    actions = {row.split("\t")[3]: row.split("\t")[8] for row in registry.log.read_text().splitlines()[1:]}
+    assert actions == {"aaa_x86": "failed", "bbb_x86": "new"}
+
+
+def test_transient_lookup_error_is_retried_but_a_persistent_one_fails(registry):
+    (registry.dir / "flaky_arm64.sif").write_bytes(b"f")
+    registry.fault("reset-fetch", 1)
+    ok = registry.run("--log", registry.log, registry.dir)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert registry.has(f"{REPO}/flaky:arm64")
+    (registry.dir / "down_arm64.sif").write_bytes(b"d")
+    registry.fault("reset-fetch", 99)
+    down = registry.run("--retries", "2", "--log", registry.log, registry.dir)
+    assert down.returncode == 1
+    assert "connection reset by peer" in down.stderr
+    assert "!! down_arm64.sif: could not inspect" in down.stdout
+
+
+def test_stalled_login_is_retried_then_gives_up(registry):
+    (registry.dir / "x_arm64.sif").write_bytes(b"x")
+    registry.fault("hang-login", 1)
+    assert registry.run("--op-timeout", "1", "--dry-run", registry.dir).returncode == 0
+    registry.fault("hang-login", 5)
+    gave_up = registry.run("--op-timeout", "1", "--retries", "2", "--dry-run", registry.dir)
+    assert gave_up.returncode == 1
+    assert "oras login failed after 2 attempts" in gave_up.stderr
+
+
+@pytest.mark.parametrize("flag", ["--push-timeout", "--op-timeout", "--retries"])
+def test_timeout_and_retry_options_must_be_positive_integers(registry, flag):
+    assert registry.run(flag, "0", registry.dir).returncode == 2
+    assert registry.run(flag, "soon", registry.dir).returncode == 2

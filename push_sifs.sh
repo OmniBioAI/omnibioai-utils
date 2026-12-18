@@ -22,12 +22,19 @@
 #
 # Usage:
 #   GH_USER=... GH_TOKEN=... ./push_sifs.sh [--arch arm64|amd64] [--log FILE.tsv]
-#       [--exclude-file FILE] [--dry-run] [SIF_DIR]
+#       [--exclude-file FILE] [--dry-run] [--push-timeout S] [--op-timeout S]
+#       [--retries N] [SIF_DIR]
 #
 #   --exclude-file  one SIF filename or package name per line (# comments
 #                   allowed), e.g. tools whose licence forbids redistribution.
 #   --dry-run       log in and inspect the registry, print what would be
 #                   pushed and why, but push nothing and write no TSV.
+#   --push-timeout  seconds one `oras push` attempt may take (default 1800).
+#   --op-timeout    seconds for each login, lookup or tag attempt (default 120).
+#   --retries       attempts per registry operation (default 3). A timed-out
+#                   or failed attempt is retried after RETRY_DELAY (default
+#                   15) x attempt seconds; pushes are idempotent, so a retry
+#                   re-sends only what the registry does not already have.
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ecosystem_path.sh"
 
@@ -38,6 +45,11 @@ REGISTRY="ghcr.io"
 # The media types apptainer's oras:// client reads (and `apptainer push` writes).
 SIF_LAYER_TYPE="application/vnd.sylabs.sif.layer.v1.sif"
 SIF_CONFIG_TYPE="application/vnd.sylabs.sif.config.v1+json"
+# oras has no timeout of its own: a stalled upload used to hang the whole run.
+PUSH_TIMEOUT=1800
+OP_TIMEOUT=120
+RETRIES=3
+RETRY_DELAY="${RETRY_DELAY:-15}"
 TSV_HEADER=$'utc_time\tarch\tsif\tname\ttag\timmutable_tag\tlocal_sha256\tsha_source\taction\tremote_digest'
 
 usage() {
@@ -98,19 +110,45 @@ local_sha256() {
 
 # ---- registry ----
 
+# Runs one registry command with a time limit per attempt, retrying timeouts
+# and failures up to RETRIES times. $1 = seconds per attempt.
+with_retry() {
+  local limit="$1" attempt rc
+  shift
+  for ((attempt = 1; ; attempt++)); do
+    timeout --kill-after=30 "$limit" "$@"
+    rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+      echo "    $1 $2 timed out after ${limit}s (attempt $attempt/$RETRIES)" >&2
+    else
+      echo "    $1 $2 failed with rc=$rc (attempt $attempt/$RETRIES)" >&2
+    fi
+    [[ $attempt -ge $RETRIES ]] && return "$rc"
+    sleep $((attempt * RETRY_DELAY))
+  done
+}
+
 # Prints "<digest> <mediaType>" per layer of a remote ref. Returns 0 if found,
-# 1 if the tag/package does not exist, 2 on any other error (auth, network).
+# 1 if the tag/package does not exist, 2 on any other error (auth, network)
+# that persists after RETRIES timed attempts.
 remote_layers() {
-  local out err rc
+  local out err attempt
   err=$(mktemp)
-  if out=$(oras manifest fetch "$1" 2>"$err"); then
-    rm -f "$err"
-    jq -r '.layers[]? | "\(.digest) \(.mediaType)"' <<<"$out"
-    return 0
-  fi
-  if grep -qiE 'not found|manifest_unknown|name_unknown' "$err"; then rc=1; else rc=2; sed 's/^/    /' "$err" >&2; fi
+  for ((attempt = 1; ; attempt++)); do
+    if out=$(timeout --kill-after=30 "$OP_TIMEOUT" oras manifest fetch "$1" 2>"$err"); then
+      rm -f "$err"
+      jq -r '.layers[]? | "\(.digest) \(.mediaType)"' <<<"$out"
+      return 0
+    fi
+    if grep -qiE 'not found|manifest_unknown|name_unknown' "$err"; then rm -f "$err"; return 1; fi
+    [[ $attempt -ge $RETRIES ]] && break
+    sleep $((attempt * RETRY_DELAY))
+  done
+  [[ -s "$err" ]] || echo "oras manifest fetch timed out after ${OP_TIMEOUT}s" > "$err"
+  sed 's/^/    /' "$err" >&2
   rm -f "$err"
-  return "$rc"
+  return 2
 }
 
 # How a remote ref relates to the local file: "ok" (this sha256 as a SIF
@@ -133,6 +171,9 @@ main() {
       --log) log="${2:-}"; shift 2 || usage ;;
       --exclude-file) exclude_file="${2:-}"; shift 2 || usage ;;
       --dry-run) dry_run=true; shift ;;
+      --push-timeout) PUSH_TIMEOUT="${2:-}"; shift 2 || usage ;;
+      --op-timeout) OP_TIMEOUT="${2:-}"; shift 2 || usage ;;
+      --retries) RETRIES="${2:-}"; shift 2 || usage ;;
       -h|--help) usage 0 ;;
       -*) echo "Unknown option: $1" >&2; usage ;;
       *) sif_dir="$1"; shift ;;
@@ -142,6 +183,10 @@ main() {
   local tag suffix
   suffix=$(sif_suffix "$arch") || { echo "--arch must be arm64 or amd64, got '$arch'" >&2; exit 2; }
   tag="$arch"
+  local n
+  for n in "$PUSH_TIMEOUT" "$OP_TIMEOUT" "$RETRIES"; do
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "--push-timeout, --op-timeout and --retries take a positive integer, got '$n'" >&2; exit 2; }
+  done
   [[ -d "$sif_dir" ]] || { echo "SIF_DIR not found: $sif_dir" >&2; exit 2; }
   sif_dir=$(cd "$sif_dir" && pwd -P)
   [[ -n "$log" ]] || log="$OMNIBIOAI_ROOT/notes/x86-node/ghcr/sif_push_${arch}.tsv"
@@ -163,15 +208,20 @@ main() {
   fi
 
   local cmd
-  for cmd in oras jq; do
+  for cmd in oras jq timeout; do
     command -v "$cmd" > /dev/null 2>&1 || { echo "$cmd not found on PATH. Install it first then re-run." >&2; exit 1; }
   done
   : "${GH_USER:?Set GH_USER env var to your GitHub username}"
   : "${GH_TOKEN:?Set GH_TOKEN env var with a PAT that has write:packages scope}"
 
   # Logged in for dry runs too: private packages are only visible with auth.
-  printf '%s' "$GH_TOKEN" | oras login "$REGISTRY" -u "$GH_USER" --password-stdin > /dev/null || { echo "oras login failed" >&2; exit 1; }
-  trap 'oras logout "$REGISTRY" > /dev/null 2>&1' EXIT
+  local attempt
+  for ((attempt = 1; ; attempt++)); do
+    printf '%s' "$GH_TOKEN" | timeout --kill-after=30 "$OP_TIMEOUT" oras login "$REGISTRY" -u "$GH_USER" --password-stdin > /dev/null && break
+    [[ $attempt -ge $RETRIES ]] && { echo "oras login failed after $RETRIES attempts" >&2; exit 1; }
+    sleep $((attempt * RETRY_DELAY))
+  done
+  trap 'timeout 30 oras logout "$REGISTRY" > /dev/null 2>&1' EXIT
 
   if ! $dry_run; then
     mkdir -p "$(dirname "$log")"
@@ -187,7 +237,7 @@ main() {
   shopt -s nullglob
   local count_total=0 count_new=0 count_updated=0 count_retyped=0 count_immutable=0 count_current=0 count_excluded=0 count_no_match=0 count_failed=0
   local base name sha_line sha sha_source imm repo mut_ref imm_ref
-  local mut_layers imm_layers mut_rc imm_rc mut_state imm_state action reason op remote_digest
+  local mut_layers imm_layers mut_rc imm_rc mut_state imm_state action reason op remote_digest limit
 
   skip() {
     echo "  [$1] $base: $2"
@@ -273,11 +323,13 @@ main() {
       echo "      ${op[*]}"
     else
       echo "=== [$action] $base -> $mut_ref + :$imm ($reason) ==="
-      if ! "${op[@]}"; then
-        fail "${op[1]} failed"
+      limit=$OP_TIMEOUT
+      [[ "${op[1]}" == push ]] && limit=$PUSH_TIMEOUT
+      if ! with_retry "$limit" "${op[@]}"; then
+        fail "${op[1]} failed after $RETRIES attempts"
         continue
       fi
-      remote_digest=$(oras resolve "$mut_ref" 2>/dev/null) || remote_digest="unresolved"
+      remote_digest=$(timeout --kill-after=30 "$OP_TIMEOUT" oras resolve "$mut_ref" 2>/dev/null) || remote_digest="unresolved"
       record "$action" "$remote_digest"
     fi
     case "$action" in
