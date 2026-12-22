@@ -28,7 +28,7 @@
 # Usage:
 #   GH_USER=... GH_TOKEN=... ./push_sifs.sh [--arch arm64|amd64] [--log FILE.tsv]
 #       [--exclude-file FILE] [--dry-run] [--push-timeout S] [--op-timeout S]
-#       [--retries N] [SIF_DIR]
+#       [--retries N] [--link-fill PAIRS.tsv] [SIF_DIR]
 #
 #   --exclude-file  one SIF filename or package name per line (# comments
 #                   allowed), e.g. tools whose licence forbids redistribution.
@@ -40,6 +40,17 @@
 #                   or failed attempt is retried after RETRY_DELAY (default
 #                   15) x attempt seconds; pushes are idempotent, so a retry
 #                   re-sends only what the registry does not already have.
+#   --link-fill     push hardlinked siblings without re-uploading: PAIRS.tsv
+#                   has "<sibling SIF>  <source SIF>" per line, the source a
+#                   hardlink of the sibling (same inode) already on GHCR. Each
+#                   sibling gets `oras cp` from the source's :<arch> to its own
+#                   :<arch> + :<arch>-<sha12>, which lets the registry mount
+#                   the blob instead of receiving it again. For every copy the
+#                   blob status lines and request method/URL/status lines of
+#                   `oras cp -d` are kept as evidence (headers and bodies, which
+#                   can carry tokens, are dropped), and the run STOPS at the
+#                   first pair where a blob was uploaded rather than mounted.
+#                   Only the listed pairs are processed.
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ecosystem_path.sh"
 
@@ -166,10 +177,120 @@ layer_state() {
   fi
 }
 
+# ---- link fill ----
+
+# Blob evidence from one `oras cp -d` log ($1), using the source manifest ($2)
+# for sizes. Prints "<mounted> <uploaded> <uploaded bytes>". A blob counts as
+# uploaded when oras reports it "Copied" instead of "Mounted"/"Exists", or when
+# the log has a PUT/PATCH to an upload session (blobs/uploads/<id>); a mount is
+# a POST to blobs/uploads/?mount=... and sends no blob data.
+cp_evidence() {
+  local cplog="$1" manifest="$2" mounted uploaded=0 bytes=0 d12 size
+  mounted=$(grep -c '^Mounted ' "$cplog")
+  for d12 in $(awk '$1 == "Copied" && $2 ~ /^[0-9a-f]+$/ {print $2}' "$cplog"); do
+    size=$(jq -r --arg d "$d12" '[.config?, .layers[]?] | map(select(. != null and ((.digest // "") | ltrimstr("sha256:") | startswith($d)))) | .[0].size // 0' <<<"$manifest" 2>/dev/null) || size=0
+    uploaded=$((uploaded + 1)); bytes=$((bytes + size))
+  done
+  if [[ $uploaded -eq 0 ]] && awk '/Request URL/ {u = $0} /Request method: "(PUT|PATCH)"/ && u ~ /blobs\/uploads\/[^?"]/ {f = 1} END {exit !f}' "$cplog"; then
+    uploaded=1 bytes=-1   # an upload session sent data that oras's status lines did not name
+  fi
+  echo "$mounted $uploaded $bytes"
+}
+
+# Runs the --link-fill pairs. Uses main()'s variables and helpers (record, fail, skip).
+link_fill() {
+  local pairs="$1" src s_name src_ref src_layers src_rc src_manifest cplog raw mounted uploaded bytes cp_ok
+  local count_filled=0 total_bytes=0 logdir="${log%.tsv}.link-fill"
+  $dry_run || mkdir -p "$logdir"
+  while IFS=$'\t' read -r base src || [[ -n "$base" ]]; do
+    base="${base%%#*}"; base="${base//[[:space:]]/}"; src="${src%%#*}"; src="${src//[[:space:]]/}"
+    [[ -z "$base" ]] && continue
+    count_total=$((count_total+1))
+    name="" imm="" sha="" sha_source=""
+    if ! name=$(sif_name "$arch" "$base") || ! s_name=$(sif_name "$arch" "${src:-x}"); then
+      fail "pair '$base' / '$src' does not map to two <name>${suffix} packages"; continue
+    fi
+    if [[ -n "${excluded[$base]:-}" || -n "${excluded[$name]:-}" ]]; then
+      skip excluded "listed in $exclude_file"; count_excluded=$((count_excluded+1)); continue
+    fi
+    if [[ ! -f "$base" || ! -f "$src" || "$(stat -c %d:%i "$base")" != "$(stat -c %d:%i "$src")" ]]; then
+      fail "not a hardlink of $src"; continue
+    fi
+    if ! sha_line=$(local_sha256 "$base"); then fail "local sha256 is ambiguous"; continue; fi
+    sha="${sha_line%%$'\t'*}"; sha_source="${sha_line#*$'\t'}"
+    imm=$(immutable_tag "$tag" "$sha")
+    repo="${REGISTRY}/${NEW_ORG}/${PKG_PREFIX}/${name}"; mut_ref="${repo}:${tag}"; imm_ref="${repo}:${imm}"
+    src_ref="${REGISTRY}/${NEW_ORG}/${PKG_PREFIX}/${s_name}:${tag}"
+
+    src_layers=$(remote_layers "$src_ref"); src_rc=$?
+    if [[ $src_rc -ne 0 || $(layer_state "$src_layers" "$sha") != ok ]]; then
+      fail "source $src_ref does not hold sha256:${sha:0:12} as a SIF layer"; continue
+    fi
+    imm_layers=$(remote_layers "$imm_ref"); imm_rc=$?
+    if [[ $imm_rc -eq 2 ]]; then fail "could not inspect $imm_ref"; continue; fi
+    imm_state=missing; [[ $imm_rc -eq 0 ]] && imm_state=$(layer_state "$imm_layers" "$sha")
+    if [[ $imm_state == other ]]; then fail "$imm_ref exists but does not contain sha256:$sha"; continue; fi
+    mut_layers=$(remote_layers "$mut_ref"); mut_rc=$?
+    if [[ $mut_rc -eq 2 ]]; then fail "could not inspect $mut_ref"; continue; fi
+    mut_state=missing; [[ $mut_rc -eq 0 ]] && mut_state=$(layer_state "$mut_layers" "$sha")
+    if [[ $mut_state == ok && $imm_state == ok ]]; then
+      echo "  [up-to-date] $base: :$tag and :$imm already hold sha256:${sha:0:12}"
+      count_current=$((count_current+1)); continue
+    fi
+
+    op=(oras cp -d "$src_ref" "${repo}:${tag},${imm}")
+    if $dry_run; then
+      echo "  [would-link-fill] $base <= $s_name (same inode): $mut_ref + :$imm"
+      echo "      ${op[*]}"
+      count_filled=$((count_filled+1)); continue
+    fi
+    echo "=== [link-fill] $base <= $s_name -> $mut_ref + :$imm ==="
+    src_manifest=$(timeout --kill-after=30 "$OP_TIMEOUT" oras manifest fetch "$src_ref" 2>/dev/null) || src_manifest='{}'
+    cplog="$logdir/$name.log"
+    raw=$(mktemp -p "$AUTH_DIR")   # full debug output may hold auth headers or token responses: lives in the 0700 run dir, deleted below
+    cp_ok=true
+    with_retry "$PUSH_TIMEOUT" "${op[@]}" > "$raw" 2>&1 || cp_ok=false
+    read -r mounted uploaded bytes <<<"$(cp_evidence "$raw" "$src_manifest")"
+    grep -E '^(Mounted|Copied|Exists|Skipped|Uploaded) |Request URL|Request method|Response Status|timed out after|failed with rc' "$raw" \
+      | grep -v -i -E 'authorization|token=|access_token' > "$cplog"
+    rm -f "$raw"
+    if ! $cp_ok; then
+      fail "oras cp failed after $RETRIES attempts (evidence: $cplog)"; continue
+    fi
+    mut_layers=$(remote_layers "$mut_ref")
+    if [[ $(layer_state "$mut_layers" "$sha") != ok ]]; then
+      fail "after oras cp, $mut_ref does not hold sha256:${sha:0:12} as a SIF layer"; continue
+    fi
+    remote_digest=$(timeout --kill-after=30 "$OP_TIMEOUT" oras resolve "$mut_ref" 2>/dev/null) || remote_digest="unresolved"
+    if [[ $uploaded -gt 0 ]]; then
+      record link-uploaded "$remote_digest"
+      total_bytes=$((total_bytes + (bytes > 0 ? bytes : 0)))
+      echo "  !! $base: $uploaded blob(s) UPLOADED ($([[ $bytes -lt 0 ]] && echo 'size unknown' || echo "$bytes bytes")), not mounted (log: $cplog)"
+      echo "  STOP: the registry did not mount the blob; not continuing with the remaining pairs."
+      count_failed=$((count_failed+1))
+      break
+    fi
+    record link-filled "$remote_digest"
+    echo "  [link-filled] $base: $mounted blob(s) mounted, 0 bytes uploaded"
+    count_filled=$((count_filled+1))
+  done < "$pairs"
+
+  echo ""
+  echo "==== Link-fill summary ($arch) ===="
+  echo "Pairs seen:                   $count_total"
+  echo "$($dry_run && echo 'Would link-fill:' || echo 'Link-filled (mounted):')       $count_filled"
+  echo "Already up to date:           $count_current"
+  echo "Excluded:                     $count_excluded"
+  echo "Failed:                       $count_failed"
+  $dry_run || echo "Blob bytes uploaded:          $total_bytes"
+  $dry_run || echo "Log: $log; oras cp debug logs: $logdir/"
+  [[ $count_failed -eq 0 ]]
+}
+
 # ---- main ----
 
 main() {
-  local arch="arm64" log="" exclude_file="" dry_run=false sif_dir="."
+  local arch="arm64" log="" exclude_file="" dry_run=false sif_dir="." link_fill_pairs=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --arch) arch="${2:-}"; shift 2 || usage ;;
@@ -179,6 +300,7 @@ main() {
       --push-timeout) PUSH_TIMEOUT="${2:-}"; shift 2 || usage ;;
       --op-timeout) OP_TIMEOUT="${2:-}"; shift 2 || usage ;;
       --retries) RETRIES="${2:-}"; shift 2 || usage ;;
+      --link-fill) link_fill_pairs="${2:-}"; shift 2 || usage ;;
       -h|--help) usage 0 ;;
       -*) echo "Unknown option: $1" >&2; usage ;;
       *) sif_dir="$1"; shift ;;
@@ -200,6 +322,10 @@ main() {
     "$sif_dir"/*) echo "Refusing to write the log inside SIF_DIR ($sif_dir): $log" >&2; exit 2 ;;
   esac
   local skipped_file="${log%.tsv}.skipped.txt"
+  if [[ -n "$link_fill_pairs" ]]; then
+    [[ -f "$link_fill_pairs" ]] || { echo "Link-fill pairs file not found: $link_fill_pairs" >&2; exit 2; }
+    link_fill_pairs=$(realpath "$link_fill_pairs")
+  fi
 
   local -A excluded=()
   if [[ -n "$exclude_file" ]]; then
@@ -262,6 +388,12 @@ main() {
     record failed
     count_failed=$((count_failed+1))
   }
+
+  if [[ -n "$link_fill_pairs" ]]; then
+    local sha_line
+    link_fill "$link_fill_pairs"
+    exit $?
+  fi
 
   for base in *.sif; do
     count_total=$((count_total+1))
