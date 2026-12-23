@@ -17,6 +17,11 @@
 # the registry. The local sha256 comes from MANIFEST.tsv / SHA256SUMS in
 # SIF_DIR when listed there, else is computed.
 #
+# Registry login is private to each run: DOCKER_CONFIG points at a fresh
+# mode-700 temp dir that is deleted on exit. The shared ~/.docker/config.json
+# is never read, written or logged out, so concurrent runs (and anything else
+# using that login) cannot log each other out.
+#
 # Every push is recorded in a TSV (default under
 # $OMNIBIOAI_ROOT/notes/x86-node/ghcr/), which may not live inside SIF_DIR.
 #
@@ -215,13 +220,18 @@ main() {
   : "${GH_TOKEN:?Set GH_TOKEN env var with a PAT that has write:packages scope}"
 
   # Logged in for dry runs too: private packages are only visible with auth.
+  # The login lives in a private config for this run only (see the header): an
+  # `oras logout` of the shared ~/.docker login by another run logged a push
+  # out mid-run on 2026-12-22. Every oras call below inherits DOCKER_CONFIG.
+  AUTH_DIR=$(umask 077 && mktemp -d) || { echo "cannot create a private registry config dir" >&2; exit 1; }
+  export DOCKER_CONFIG="$AUTH_DIR"
+  trap 'rm -rf "$AUTH_DIR"' EXIT
   local attempt
   for ((attempt = 1; ; attempt++)); do
     printf '%s' "$GH_TOKEN" | timeout --kill-after=30 "$OP_TIMEOUT" oras login "$REGISTRY" -u "$GH_USER" --password-stdin > /dev/null && break
     [[ $attempt -ge $RETRIES ]] && { echo "oras login failed after $RETRIES attempts" >&2; exit 1; }
     sleep $((attempt * RETRY_DELAY))
   done
-  trap 'timeout 30 oras logout "$REGISTRY" > /dev/null 2>&1' EXIT
 
   if ! $dry_run; then
     mkdir -p "$(dirname "$log")"

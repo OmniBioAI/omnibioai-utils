@@ -74,11 +74,14 @@ def test_local_sha256_prefers_manifest_then_sums_then_computes(tmp_path):
 FAKE_ORAS = r"""#!/bin/bash
 state="$FAKE_ORAS_STATE"
 echo "$*" >> "$state/calls.log"
+echo "$1 ${DOCKER_CONFIG:-<unset>}" >> "$state/docker_config.log"
 key() { echo "$1" | tr '/:' '__'; }
 # Fault injection: a file $state/<name> holding N makes the next N calls misbehave.
 fault() { local f="$state/$1" n; [ -s "$f" ] || return 1; n=$(cat "$f"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$f"; }
 case "$1" in
-  login) fault hang-login && exec sleep 30; exit 0 ;;
+  login) fault hang-login && exec sleep 30
+    # like the real oras: the login is stored in $DOCKER_CONFIG/config.json, else ~/.docker
+    d="${DOCKER_CONFIG:-$HOME/.docker}"; mkdir -p "$d"; echo '{"auths":{"ghcr.io":{"auth":"dTp0"}}}' > "$d/config.json"; exit 0 ;;
   logout) exit 0 ;;
   manifest)
     ref="$3"
@@ -122,7 +125,10 @@ def registry(tmp_path):
     class Registry:
         dir = sifs
         log = tmp_path / "notes" / "ghcr" / "push.tsv"
-        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t", "RETRY_DELAY": "0"}
+        home = tmp_path / "home"
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ORAS_STATE": str(state), "GH_USER": "u", "GH_TOKEN": "t",
+               "RETRY_DELAY": "0", "HOME": str(home)}
+        env.pop("DOCKER_CONFIG", None)
 
         @staticmethod
         def put(ref, content, media_type=SIF_LAYER):
@@ -138,6 +144,14 @@ def registry(tmp_path):
         def fault(name, count):
             """Make the fake oras misbehave on its next `count` calls of one kind."""
             (state / name).write_text(str(count))
+
+        @staticmethod
+        def env_home():
+            return Path(Registry.env["HOME"])
+
+        @staticmethod
+        def state_file(name):
+            return state / name
 
         @staticmethod
         def calls():
@@ -181,7 +195,7 @@ def test_dry_run_lists_actions_and_pushes_nothing(registry):
     assert f"fresh_x86_x86_64.sif:{SIF_LAYER}" in out
     calls = registry.calls()
     assert not [c for c in calls if c.split()[0] in ("push", "tag")]
-    assert calls[0].startswith("login") and calls[-1] == "logout ghcr.io"
+    assert calls[0].startswith("login") and not [c for c in calls if c.startswith("logout")]
     assert not registry.log.exists()
 
 
@@ -193,7 +207,7 @@ def test_real_run_pushes_bare_filenames_and_records_digests(registry):
     assert f"{PUSH_OPTS} {REPO}/fresh_x86:amd64,amd64-{fresh_sha[:12]} fresh_x86_x86_64.sif:{SIF_LAYER}" in registry.calls()
     assert f"tag {REPO}/legacy_x86:amd64 amd64-{sha['legacy']}" in registry.calls()
     assert registry.has(f"{REPO}/changed_x86:amd64-{hashlib.sha256(b'changed').hexdigest()[:12]}")
-    assert registry.calls()[-1] == "logout ghcr.io"
+    assert not [c for c in registry.calls() if c.startswith("logout")]
     rows = [line.split("\t") for line in registry.log.read_text().splitlines()]
     header = rows[0]
     assert header == ["utc_time", "arch", "sif", "name", "tag", "immutable_tag", "local_sha256", "sha_source", "action", "remote_digest"]
@@ -232,7 +246,7 @@ def test_registry_error_and_immutable_conflict_fail_the_run(registry):
     assert "!! broken_arm64.sif: could not inspect" in result.stdout
     assert "!! clash_arm64.sif:" in result.stdout and "does not contain" in result.stdout
     assert not [c for c in registry.calls() if c.split()[0] in ("push", "tag")]
-    assert registry.calls()[-1] == "logout ghcr.io"
+    assert not [c for c in registry.calls() if c.startswith("logout")]
 
 
 def test_rejects_log_inside_sif_dir_bad_arch_and_missing_exclude_file(registry):
@@ -338,3 +352,26 @@ def test_stalled_login_is_retried_then_gives_up(registry):
 def test_timeout_and_retry_options_must_be_positive_integers(registry, flag):
     assert registry.run(flag, "0", registry.dir).returncode == 2
     assert registry.run(flag, "soon", registry.dir).returncode == 2
+
+
+def test_registry_login_is_private_to_each_run_and_never_logged_out(registry):
+    """Every oras call of a run uses one private DOCKER_CONFIG that is removed
+    afterwards; the shared ~/.docker/config.json is left exactly as it was and
+    nothing runs `oras logout` (another run's logout of the shared login broke
+    a push mid-run on 2026-12-22)."""
+    shared = registry.env_home() / ".docker" / "config.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text('{"auths":{"ghcr.io":{"auth":"b3duZXI6c2hhcmVk"}}}')
+    before = shared.read_bytes()
+    (registry.dir / "one_arm64.sif").write_bytes(b"1")
+    first = registry.run("--log", registry.log, registry.dir)
+    (registry.dir / "two_arm64.sif").write_bytes(b"2")
+    second = registry.run("--dry-run", registry.dir)
+    assert first.returncode == 0 and second.returncode == 0, first.stdout + first.stderr + second.stderr
+    assert shared.read_bytes() == before
+    assert not [c for c in registry.calls() if c.startswith("logout")]
+    configs = [line.split(" ", 1)[1] for line in registry.state_file("docker_config.log").read_text().splitlines()]
+    assert "<unset>" not in configs
+    assert not any(c == str(shared.parent) for c in configs)
+    assert len(set(configs)) == 2          # one private config per run, shared by all of that run's calls
+    assert not any(os.path.exists(c) for c in configs)   # removed when the run ended
