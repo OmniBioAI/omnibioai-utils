@@ -82,19 +82,31 @@ def test_split_general_corpus_in_temp_copy(tmp_path):
     from the source directory, and use the portable find/path idioms
     (no -printf, PWD-relative paths stripped) rather than GNU-only ones."""
     source = ROOT / "pubmed" / "split_general_corpus.sh"
-    script = tmp_path / "split.sh"
-    text = source.read_text().replace(
-        'SRC="/home/manish/Desktop/omnibioai-ecosystem/data/PubMed/Abstracts/_general_corpus"',
-        f'SRC="{tmp_path / "parent" / "_general_corpus"}"',
-    ).replace("CHUNK_SIZE=500000", "CHUNK_SIZE=2").replace("/tmp/gc_filelist.txt", f'"{tmp_path / "filelist.txt"}"').replace("/tmp/gc_chunk_", f'"{tmp_path / "gc_chunk_"}"')
+    # The script sources ../ecosystem_path.sh, so copy it next to a pubmed/ dir,
+    # and pin OMNIBIOAI_ROOT to a temp root: without it the copy would resolve
+    # the real ecosystem root and move the real _general_corpus.
+    utils = tmp_path / "utils"
+    (utils / "pubmed").mkdir(parents=True)
+    shutil.copy(ROOT / "ecosystem_path.sh", utils / "ecosystem_path.sh")
+    script = utils / "pubmed" / "split.sh"
+    text = source.read_text()
+    for old, new in [
+        ("CHUNK_SIZE=500000", "CHUNK_SIZE=2"),
+        ("/tmp/gc_filelist.txt", f'"{tmp_path / "filelist.txt"}"'),
+        ("/tmp/gc_chunk_", f'"{tmp_path / "gc_chunk_"}"'),
+    ]:
+        assert old in text
+        text = text.replace(old, new)
     script.write_text(text)
-    src_dir = tmp_path / "parent" / "_general_corpus"
+    root = tmp_path / "root"
+    src_dir = root / "data" / "PubMed" / "Abstracts" / "_general_corpus"
     src_dir.mkdir(parents=True)
     for number in range(5):
         (src_dir / f"{number}.json").write_text("{}")
-    result = subprocess.run(["bash", str(script)], text=True, capture_output=True)
+    result = subprocess.run(["bash", str(script)], text=True, capture_output=True,
+                            env={**os.environ, "OMNIBIOAI_ROOT": str(root)})
     assert result.returncode == 0, result.stderr
-    assert len(list((tmp_path / "parent").glob("_general_corpus_chunk*/*.json"))) == 5
+    assert len(list(src_dir.parent.glob("_general_corpus_chunk*/*.json"))) == 5
     assert not list(src_dir.glob("*.json"))
     assert "-printf" not in text
     assert '"${path#./}"' in text
