@@ -99,8 +99,26 @@ case "$1" in
     sha=$(sha256sum "$file" | cut -d' ' -f1)
     repo="${target%:*}"; tags="${target##*:}"
     for t in ${tags//,/ }; do
-      printf '{"layers":[{"digest":"sha256:%s","mediaType":"%s"}],"pushed":"%s"}' "$sha" "$mt" "$RANDOM" > "$state/$(key "$repo:$t")"
+      printf '{"config":{"digest":"sha256:e3b0c442","size":0},"layers":[{"digest":"sha256:%s","mediaType":"%s","size":%s}],"pushed":"%s"}' "$sha" "$mt" "$(stat -c %s "$file")" "$RANDOM" > "$state/$(key "$repo:$t")"
     done ;;
+  cp)
+    shift; [[ "$1" == -d ]] && shift
+    src="$1"; dst="$2"; repo="${dst%:*}"; tags="${dst##*:}"
+    fault hang-cp && exec sleep 30
+    [ -f "$state/$(key "$src")" ] || { echo "Error: $src: not found" >&2; exit 1; }
+    # debug-style output; the header line must never reach the kept evidence log
+    echo '> Request URL: "https://ghcr.io/v2/omnibioai/x/blobs/uploads/?mount=sha256:aa&from=omnibioai/y"'
+    echo '> Request method: "POST"'
+    echo '   "Authorization": "Bearer SECRET-TOKEN"'
+    d12=$(jq -r '.layers[0].digest' "$state/$(key "$src")" | cut -c8-19)
+    if fault upload-cp; then
+      echo '> Request URL: "https://ghcr.io/v2/omnibioai/x/blobs/uploads/0f1e-77?_state=abc"'
+      echo '> Request method: "PUT"'
+      echo "Copied  $d12 blob.sif"
+    else
+      echo "Mounted $d12 blob.sif"
+    fi
+    for t in ${tags//,/ }; do cp "$state/$(key "$src")" "$state/$(key "$repo:$t")"; done ;;
   tag)
     src="$2"; repo="${src%:*}"
     cp "$state/$(key "$src")" "$state/$(key "$repo:$3")" ;;
@@ -375,3 +393,108 @@ def test_registry_login_is_private_to_each_run_and_never_logged_out(registry):
     assert not any(c == str(shared.parent) for c in configs)
     assert len(set(configs)) == 2          # one private config per run, shared by all of that run's calls
     assert not any(os.path.exists(c) for c in configs)   # removed when the run ended
+
+
+FIXTURES = ROOT / "tests" / "fixtures"
+FIXTURE_SOURCE_MANIFEST = json.dumps({
+    "config": {"digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "size": 0},
+    "layers": [{"digest": "sha256:e5727153ffa9120b60395830127dcc9fbc2e92f3dd2229051838a5a7a3156d43", "size": 5000000}],
+})
+
+
+def test_cp_evidence_reads_a_real_mount_log():
+    """Debug log of `oras cp` between two repositories of a real registry
+    (registry:2.8.3): the SIF blob was mounted and nothing was uploaded."""
+    result = call("cp_evidence", FIXTURES / "oras-cp-debug-mounted.txt", FIXTURE_SOURCE_MANIFEST)
+    assert result.stdout.split() == ["1", "0", "0"]
+
+
+def test_cp_evidence_reads_a_real_upload_log():
+    """Debug log of the same artifact copied in from an OCI layout, which
+    has to upload the blob: one 5 MB blob counted as uploaded."""
+    result = call("cp_evidence", FIXTURES / "oras-cp-debug-uploaded.txt", FIXTURE_SOURCE_MANIFEST)
+    assert result.stdout.split() == ["0", "1", "5000000"]
+
+
+def _link_group(registry, *siblings):
+    """One representative SIF plus hardlinked siblings; the representative is pushed."""
+    rep = registry.dir / "rep_x86_x86_64.sif"
+    rep.write_bytes(b"shared image")
+    for sib in siblings:
+        os.link(rep, registry.dir / f"{sib}_x86_64.sif")
+    exclude = registry.dir.parent / "siblings.exclude"
+    exclude.write_text("".join(f"{sib}_x86_64.sif\n" for sib in siblings))
+    assert registry.run("--arch", "amd64", "--exclude-file", exclude, "--log", registry.log, registry.dir).returncode == 0
+    pairs = registry.dir.parent / "pairs.tsv"
+    pairs.write_text("# sibling\tsource\n" + "".join(f"{sib}_x86_64.sif\trep_x86_x86_64.sif\n" for sib in siblings))
+    return pairs, hashlib.sha256(b"shared image").hexdigest()
+
+
+def test_link_fill_copies_from_the_representative_and_keeps_clean_evidence(registry):
+    pairs, sha = _link_group(registry, "sib_a_x86", "sib_b_x86")
+    dry = registry.run("--arch", "amd64", "--link-fill", pairs, "--dry-run", "--log", registry.log, registry.dir)
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert f"oras cp -d {REPO}/rep_x86:amd64 {REPO}/sib_a_x86:amd64,amd64-{sha[:12]}" in dry.stdout
+    assert "Would link-fill:       2" in dry.stdout
+    assert not [c for c in registry.calls() if c.startswith("cp ")]
+
+    result = registry.run("--arch", "amd64", "--link-fill", pairs, "--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "[link-filled] sib_a_x86_x86_64.sif: 1 blob(s) mounted, 0 bytes uploaded" in result.stdout
+    assert "Blob bytes uploaded:          0" in result.stdout
+    for sib in ("sib_a_x86", "sib_b_x86"):
+        assert registry.has(f"{REPO}/{sib}:amd64") and registry.has(f"{REPO}/{sib}:amd64-{sha[:12]}")
+    assert not [c for c in registry.calls() if c.startswith("push ") and "sib_" in c]
+    actions = [row.split("\t")[8] for row in registry.log.read_text().splitlines()[1:]]
+    assert actions == ["new", "link-filled", "link-filled"]
+    evidence = (registry.log.parent / "push.link-fill" / "sib_a_x86.log").read_text()
+    assert "Mounted " in evidence and "mount=" in evidence
+    assert "SECRET-TOKEN" not in evidence and "Authorization" not in evidence
+
+    again = registry.run("--arch", "amd64", "--link-fill", pairs, "--log", registry.log, registry.dir)
+    assert "Already up to date:           2" in again.stdout
+
+
+def test_link_fill_stops_at_the_first_blob_that_was_uploaded(registry):
+    pairs, _ = _link_group(registry, "sib_a_x86", "sib_b_x86")
+    registry.fault("upload-cp", 1)
+    result = registry.run("--arch", "amd64", "--link-fill", pairs, "--log", registry.log, registry.dir)
+    assert result.returncode == 1
+    assert "!! sib_a_x86_x86_64.sif: 1 blob(s) UPLOADED (12 bytes), not mounted" in result.stdout
+    assert "STOP: the registry did not mount the blob" in result.stdout
+    assert "Blob bytes uploaded:          12" in result.stdout
+    assert len([c for c in registry.calls() if c.startswith("cp ")]) == 1
+    assert registry.log.read_text().splitlines()[-1].split("\t")[8] == "link-uploaded"
+
+
+def test_link_fill_refuses_bad_pairs(registry):
+    pairs, _ = _link_group(registry, "sib_a_x86")
+    (registry.dir / "lonely_x86_x86_64.sif").write_bytes(b"other image")
+    (registry.dir / "copy_x86_x86_64.sif").write_bytes(b"shared image")   # same bytes, not a hardlink
+    os.link(registry.dir / "lonely_x86_x86_64.sif", registry.dir / "lonely_twin_x86_x86_64.sif")
+    pairs.write_text(
+        "copy_x86_x86_64.sif\trep_x86_x86_64.sif\n"
+        "lonely_twin_x86_x86_64.sif\tlonely_x86_x86_64.sif\n"
+        "sib_a_x86_x86_64.sif\trep_x86_x86_64.sif\n"
+    )
+    held = registry.dir.parent / "held.txt"
+    held.write_text("sib_a_x86\n")
+    result = registry.run("--arch", "amd64", "--link-fill", pairs, "--exclude-file", held, "--log", registry.log, registry.dir)
+    assert result.returncode == 1
+    assert "!! copy_x86_x86_64.sif: not a hardlink of rep_x86_x86_64.sif" in result.stdout
+    assert "!! lonely_twin_x86_x86_64.sif: source ghcr.io/omnibioai/omnibioai-sif/lonely_x86:amd64 does not hold" in result.stdout
+    assert "[excluded] sib_a_x86_x86_64.sif" in result.stdout
+    assert not [c for c in registry.calls() if c.startswith("cp ")]
+
+
+def test_link_fill_retries_a_stalled_copy(registry):
+    pairs, _ = _link_group(registry, "sib_a_x86")
+    registry.fault("hang-cp", 1)
+    result = registry.run("--arch", "amd64", "--link-fill", pairs, "--push-timeout", "2", "--retries", "2", "--log", registry.log, registry.dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len([c for c in registry.calls() if c.startswith("cp ")]) == 2
+    assert "[link-filled] sib_a_x86_x86_64.sif" in result.stdout
+
+
+def test_link_fill_needs_an_existing_pairs_file(registry):
+    assert registry.run("--link-fill", registry.dir / "nope.tsv", "--log", registry.log, registry.dir).returncode == 2

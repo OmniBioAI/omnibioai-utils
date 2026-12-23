@@ -1,0 +1,135 @@
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #0
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/manifests/sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440"
+> Request method: "HEAD"
+> Request headers:
+   "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.oci.artifact.manifest.v1+json"
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #0
+< Response Status: "404 Not Found"
+< Response headers:
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "191"
+   "Content-Type": "application/json; charset=utf-8"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #1
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/sha256:e5727153ffa9120b60395830127dcc9fbc2e92f3dd2229051838a5a7a3156d43"
+> Request method: "HEAD"
+> Request headers:
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #2
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+> Request method: "HEAD"
+> Request headers:
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #1
+< Response Status: "404 Not Found"
+< Response headers:
+   "Content-Type": "application/json; charset=utf-8"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "157"
+Copying e5727153ffa9 t_x86_64.sif
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #3
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/"
+> Request method: "POST"
+> Request headers:
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #2
+< Response Status: "404 Not Found"
+< Response headers:
+   "Content-Type": "application/json; charset=utf-8"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "157"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #4
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/"
+> Request method: "POST"
+> Request headers:
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #4
+< Response Status: "202 Accepted"
+< Response headers:
+   "Content-Length": "0"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "Docker-Upload-Uuid": "dd6973fc-d040-45af-83fb-3bddbc68e16b"
+   "Location": "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/dd6973fc-d040-45af-83fb-3bddbc68e16b?_state=iWF-_nKI2fQB_YIEn62gE3poBUiNlATzc2nmZiZk-r97Ik5hbWUiOiJvbW5pYmlvYWktc2lmL2MiLCJVVUlEIjoiZGQ2OTczZmMtZDA0MC00NWFmLTgzZmItM2JkZGJjNjhlMTZiIiwiT2Zmc2V0IjowLCJTdGFydGVkQXQiOiIyMDI2LTEyLTIyVDA3OjE5OjAzLjgwODU1MjA2NFoifQ%3D%3D"
+   "Range": "0-0"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #5
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/dd6973fc-d040-45af-83fb-3bddbc68e16b?_state=iWF-_nKI2fQB_YIEn62gE3poBUiNlATzc2nmZiZk-r97Ik5hbWUiOiJvbW5pYmlvYWktc2lmL2MiLCJVVUlEIjoiZGQ2OTczZmMtZDA0MC00NWFmLTgzZmItM2JkZGJjNjhlMTZiIiwiT2Zmc2V0IjowLCJTdGFydGVkQXQiOiIyMDI2LTEyLTIyVDA3OjE5OjAzLjgwODU1MjA2NFoifQ%3D%3D&digest=sha256%3Ae3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+> Request method: "PUT"
+> Request headers:
+   "Content-Type": "application/octet-stream"
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #3
+< Response Status: "202 Accepted"
+< Response headers:
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "Docker-Upload-Uuid": "2ee001e1-478b-461e-b684-b964f1de6e30"
+   "Location": "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/2ee001e1-478b-461e-b684-b964f1de6e30?_state=x1wVZGvlHTsO20eTaXG5bSDsGK3xl3QKH_ryL7TJ_vV7Ik5hbWUiOiJvbW5pYmlvYWktc2lmL2MiLCJVVUlEIjoiMmVlMDAxZTEtNDc4Yi00NjFlLWI2ODQtYjk2NGYxZGU2ZTMwIiwiT2Zmc2V0IjowLCJTdGFydGVkQXQiOiIyMDI2LTEyLTIyVDA3OjE5OjAzLjgwODkxMzUxNloifQ%3D%3D"
+   "Range": "0-0"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "0"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #6
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/uploads/2ee001e1-478b-461e-b684-b964f1de6e30?_state=x1wVZGvlHTsO20eTaXG5bSDsGK3xl3QKH_ryL7TJ_vV7Ik5hbWUiOiJvbW5pYmlvYWktc2lmL2MiLCJVVUlEIjoiMmVlMDAxZTEtNDc4Yi00NjFlLWI2ODQtYjk2NGYxZGU2ZTMwIiwiT2Zmc2V0IjowLCJTdGFydGVkQXQiOiIyMDI2LTEyLTIyVDA3OjE5OjAzLjgwODkxMzUxNloifQ%3D%3D&digest=sha256%3Ae5727153ffa9120b60395830127dcc9fbc2e92f3dd2229051838a5a7a3156d43"
+> Request method: "PUT"
+> Request headers:
+   "Content-Type": "application/octet-stream"
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #5
+< Response Status: "201 Created"
+< Response headers:
+   "Location": "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "0"
+   "Docker-Content-Digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #6
+< Response Status: "201 Created"
+< Response headers:
+   "Content-Length": "0"
+   "Docker-Content-Digest": "sha256:e5727153ffa9120b60395830127dcc9fbc2e92f3dd2229051838a5a7a3156d43"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "Location": "http://127.0.0.1:55000/v2/omnibioai-sif/c/blobs/sha256:e5727153ffa9120b60395830127dcc9fbc2e92f3dd2229051838a5a7a3156d43"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+Copied  e5727153ffa9 t_x86_64.sif
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #7
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/manifests/amd64"
+> Request method: "PUT"
+> Request headers:
+   "Content-Type": "application/vnd.oci.image.manifest.v1+json"
+   "User-Agent": "oras/1.2.3"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #7
+< Response Status: "201 Created"
+< Response headers:
+   "Docker-Content-Digest": "sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "Location": "http://127.0.0.1:55000/v2/omnibioai-sif/c/manifests/sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440"
+   "X-Content-Type-Options": "nosniff"
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "0"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Request #8
+> Request URL: "http://127.0.0.1:55000/v2/omnibioai-sif/c/manifests/sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440"
+> Request method: "GET"
+> Request headers:
+   "User-Agent": "oras/1.2.3"
+   "Accept": "application/vnd.oci.image.manifest.v1+json"
+time=2026-12-22T01:19:03-06:00 level=debug msg=Response #8
+< Response Status: "200 OK"
+< Response headers:
+   "Date": "Tue, 22 Dec 2026 07:19:03 GMT"
+   "Content-Length": "538"
+   "Content-Type": "application/vnd.oci.image.manifest.v1+json"
+   "Docker-Content-Digest": "sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440"
+   "Docker-Distribution-Api-Version": "registry/2.0"
+   "Etag": "\"sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440\""
+   "X-Content-Type-Options": "nosniff"
+Copied [oci-layout] ./lay:amd64 => [registry] 127.0.0.1:55000/omnibioai-sif/c:amd64
+Digest: sha256:41d6509ecc4aef77cf0c2ba5ed848fcbaf4daf6ffa186388f0a5332a5f0af440
